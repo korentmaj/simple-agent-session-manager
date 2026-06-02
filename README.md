@@ -1,4 +1,4 @@
-# Agent Session Manager
+# Session Manager
 
 A tiny, dependency-free dashboard + TUI that shows all of your active
 [Claude Code](https://claude.com/claude-code) sessions at a glance — which ones
