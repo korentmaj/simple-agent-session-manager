@@ -7,7 +7,7 @@
 A small local dashboard (and a TUI) for keeping track of your
 [Claude Code](https://claude.com/claude-code) sessions. When you've got a few
 running across different projects, it shows you which ones are working, which
-finished, and which are sitting there waiting for an answer — scoped to whatever
+finished, and which are sitting there waiting for an answer - scoped to whatever
 repo you're in.
 
 <p align="center">
@@ -17,17 +17,17 @@ repo you're in.
 ## Why this exists
 
 I built this for myself. I used to use the GitHub Copilot Chat extension in VS
-Code and genuinely liked it — then they completely fucked it up. The thing I
+Code and genuinely liked it - then they completely fucked it up. The thing I
 missed most was just seeing the state of each session and being able to answer
 it without digging through a pile of terminals.
 
 So this is that, kept simple. Claude Code already writes everything to local
 transcripts; this just reads them and puts a small view on top. Other people
-have probably built something like it — I figured, shit, why not share mine.
+have probably built something like it - I figured, shit, why not share mine.
 
 It's Claude-only (it works with the `claude` CLI and the VS Code extension,
 since that's what I use). If you want to turn it into a real VS Code extension,
-go for it — PRs welcome, and per the GPL anything you ship has to stay open.
+go for it - PRs welcome, and per the GPL anything you ship has to stay open.
 
 ## What it does
 
@@ -44,7 +44,7 @@ go for it — PRs welcome, and per the GPL anything you ship has to stay open.
 ## Requirements
 
 Python 3.8+ and [Claude Code](https://claude.com/claude-code) with the `claude`
-CLI on your `PATH`. That's it — the server is pure standard library.
+CLI on your `PATH`. That's it - the server is pure standard library.
 
 ## Quick start
 
@@ -93,7 +93,7 @@ working / needs-you / finished, `r` refreshes, `q` quits. Needs a real terminal;
 ## Configuration
 
 Optional. The defaults are fine. To change anything, edit `config.ini`
-(next to `server.py`) — it's fully commented. Twenty-ish knobs: port, theme,
+(next to `server.py`) - it's fully commented. Twenty-ish knobs: port, theme,
 which transitions notify you, what the Resume button does, the answer permission
 mode, and so on.
 
