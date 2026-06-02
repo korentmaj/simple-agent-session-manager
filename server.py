@@ -60,7 +60,7 @@ PROJECTS_DIR = CLAUDE_DIR / "projects"
 # Precedence: env var  >  config file  >  these defaults.
 _DEFAULTS = {
     "host": "127.0.0.1", "port": "3456", "hours_back": "24", "poll_interval_secs": "2",
-    "theme": "auto", "title": "Session Manager", "context_limit": "200000", "default_filter": "",
+    "theme": "auto", "title": "Simple Agent Session Manager", "context_limit": "200000", "default_filter": "",
     "show_finished": "true", "max_sessions_per_repo": "5", "preview_chars": "240",
     "notify": "true", "notify_poll_secs": "4", "notify_on": "waiting", "notify_sound": "false",
     "editor": "code", "terminal": "auto", "open_target": "terminal",
