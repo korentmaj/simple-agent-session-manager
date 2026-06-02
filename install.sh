@@ -1,5 +1,5 @@
 #!/bin/sh
-# Claude Sessions Dashboard — installer for macOS / Linux
+# Simple Agent Session Manager — installer for macOS / Linux
 # POSIX-sh compatible. Does NOT require root.
 # Usage: sh install.sh [--port PORT]
 #
@@ -21,10 +21,8 @@ SERVER_PY="$REPO_DIR/server.py"
 # ─── banner ───────────────────────────────────────────────────────────────────
 
 echo ""
-echo "╔══════════════════════════════════════════════════════════════╗"
-echo "║        Claude Sessions Dashboard  —  local installer         ║"
-echo "║  100 % local · no dependencies · Claude Code only           ║"
-echo "╚══════════════════════════════════════════════════════════════╝"
+echo "  Simple Agent Session Manager - local installer"
+echo "  100% local, no dependencies, Claude Code only."
 echo ""
 
 # ─── verify server.py present ─────────────────────────────────────────────────
@@ -89,7 +87,7 @@ OS="$(uname -s)"
 
 if [ "$OS" = "Darwin" ]; then
     PLIST_DIR="$HOME/Library/LaunchAgents"
-    PLIST_FILE="$PLIST_DIR/com.user.claude-dashboard.plist"
+    PLIST_FILE="$PLIST_DIR/com.user.simple-agent-session-manager.plist"
     echo "      macOS — create a launchd user agent:"
     echo ""
     echo "      mkdir -p $PLIST_DIR"
@@ -100,7 +98,7 @@ if [ "$OS" = "Darwin" ]; then
   "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key>             <string>com.user.claude-dashboard</string>
+  <key>Label</key>             <string>com.user.simple-agent-session-manager</string>
   <key>ProgramArguments</key>
   <array>
     <string>$(command -v python3)</string>
@@ -108,12 +106,12 @@ if [ "$OS" = "Darwin" ]; then
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>CLAUDE_DASHBOARD_PORT</key><string>${PORT}</string>
+    <key>SASM_PORT</key><string>${PORT}</string>
   </dict>
   <key>RunAtLoad</key>         <true/>
   <key>KeepAlive</key>         <false/>
-  <key>StandardOutPath</key>   <string>/tmp/claude-dashboard.log</string>
-  <key>StandardErrorPath</key> <string>/tmp/claude-dashboard.err</string>
+  <key>StandardOutPath</key>   <string>/tmp/simple-agent-session-manager.log</string>
+  <key>StandardErrorPath</key> <string>/tmp/simple-agent-session-manager.err</string>
 </dict>
 </plist>
 PLIST
@@ -126,20 +124,20 @@ PLIST
 else
     # Linux
     SYSTEMD_DIR="$HOME/.config/systemd/user"
-    UNIT_FILE="$SYSTEMD_DIR/claude-dashboard.service"
+    UNIT_FILE="$SYSTEMD_DIR/simple-agent-session-manager.service"
     echo "      Linux — create a systemd --user service:"
     echo ""
     echo "      mkdir -p $SYSTEMD_DIR"
     echo "      cat > $UNIT_FILE << 'EOF'"
     cat <<UNIT
 [Unit]
-Description=Claude Sessions Dashboard
+Description=Simple Agent Session Manager
 After=network.target
 
 [Service]
 Type=simple
 ExecStart=$(command -v python3) ${SERVER_PY}
-Environment=CLAUDE_DASHBOARD_PORT=${PORT}
+Environment=SASM_PORT=${PORT}
 Restart=on-failure
 
 [Install]
@@ -149,18 +147,18 @@ UNIT
     echo ""
     echo "      Then enable and start it:"
     echo "        systemctl --user daemon-reload"
-    echo "        systemctl --user enable --now claude-dashboard"
+    echo "        systemctl --user enable --now simple-agent-session-manager"
     echo ""
-    echo "      Status:  systemctl --user status claude-dashboard"
+    echo "      Status:  systemctl --user status simple-agent-session-manager"
 fi
 
 # ─── start the server now ─────────────────────────────────────────────────────
 
 echo ""
 echo "Starting the server now (nohup, background)..."
-CLAUDE_DASHBOARD_PORT="$PORT" nohup python3 "$SERVER_PY" >> /tmp/claude-dashboard.log 2>&1 &
+SASM_PORT="$PORT" nohup python3 "$SERVER_PY" >> /tmp/simple-agent-session-manager.log 2>&1 &
 SERVER_PID=$!
-echo "Server started (PID $SERVER_PID). Log: /tmp/claude-dashboard.log"
+echo "Server started (PID $SERVER_PID). Log: /tmp/simple-agent-session-manager.log"
 
 # ─── done ─────────────────────────────────────────────────────────────────────
 

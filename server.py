@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Claude Sessions Dashboard
-=========================
+Simple Agent Session Manager
+============================
 
 A tiny, dependency-free, fully-local dashboard that shows all of your active
 Claude Code sessions at a glance — which ones are waiting for your input, which
@@ -17,10 +17,10 @@ Run:
 
 Then open http://localhost:3456 (or bind it to a VS Code keybinding — see README).
 
-Configuration (environment variables):
-    CLAUDE_DASHBOARD_PORT    TCP port to listen on            (default: 3456)
-    CLAUDE_DASHBOARD_HOURS   Only show sessions newer than N hours (default: 24)
-    CLAUDE_DASHBOARD_EDITOR  Editor command for the "Open" button (default: code)
+Configuration:
+    Optional. Edit `config.ini` next to this file (it's fully commented), or set
+    any key via an environment variable named SASM_<KEY> (uppercase), e.g.
+    SASM_PORT=8080. Precedence: env var > config.ini > built-in default.
 
 Copyright (C) 2026 Maj Korent
 
@@ -55,8 +55,8 @@ from pathlib import Path
 CLAUDE_DIR   = Path.home() / ".claude"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 
-# Built-in defaults. Every key can be set in `claude-dashboard.ini` ([dashboard]
-# section, next to this file) or overridden by an env var CLAUDE_DASHBOARD_<KEY>.
+# Built-in defaults. Every key can be set in `config.ini` ([dashboard] section,
+# next to this file) or overridden by an env var SASM_<KEY> (uppercase).
 # Precedence: env var  >  config file  >  these defaults.
 _DEFAULTS = {
     "host": "127.0.0.1", "port": "3456", "hours_back": "24", "poll_interval_secs": "2",
@@ -71,7 +71,7 @@ _DEFAULTS = {
 def _load_config():
     parser = configparser.ConfigParser()
     parser["dashboard"] = dict(_DEFAULTS)
-    path = os.environ.get("CLAUDE_DASHBOARD_CONFIG") or str(Path(__file__).with_name("claude-dashboard.ini"))
+    path = os.environ.get("SASM_CONFIG") or str(Path(__file__).with_name("config.ini"))
     try:
         if os.path.exists(path):
             parser.read(path, encoding="utf-8")
@@ -79,7 +79,7 @@ def _load_config():
         pass
     section = parser["dashboard"]
     for key in _DEFAULTS:                       # env vars win over the file
-        env = os.environ.get("CLAUDE_DASHBOARD_" + key.upper())
+        env = os.environ.get("SASM_" + key.upper())
         if env is not None:
             section[key] = env
     return section
@@ -92,7 +92,7 @@ PORT           = C.getint("port", 3456)
 HOURS_BACK     = C.getfloat("hours_back", 24)
 POLL_MS        = int(C.getfloat("poll_interval_secs", 2) * 1000)
 THEME          = C.get("theme", "auto").strip().lower()
-TITLE          = C.get("title", "Claude Sessions")
+TITLE          = C.get("title", "Simple Agent Session Manager")
 CONTEXT_LIMIT  = C.getint("context_limit", 200000)
 DEFAULT_FILTER = C.get("default_filter", "").strip().lower()
 SHOW_FINISHED  = C.getboolean("show_finished", True)
@@ -750,7 +750,7 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Claude Sessions</title>
+<title>Simple Agent Session Manager</title>
 <style>
   :root {
     --bg:        #F0EEE6;
@@ -1067,7 +1067,7 @@ PAGE = r"""<!DOCTYPE html>
 <body>
 <header>
   <div class="top">
-    <h1>Claude Sessions</h1>
+    <h1>Simple Agent Session Manager</h1>
     <span class="live"><span class="dot"></span> live</span>
   </div>
   <div class="controls">
@@ -1083,13 +1083,13 @@ PAGE = r"""<!DOCTYPE html>
 <script>
 "use strict";
 const PAGE_VERSION = "__VERSION__";   // baked in at load; auto-reload if server is newer
-const UI = __CONFIG__;                // settings injected from claude-dashboard.ini
+const UI = __CONFIG__;                // settings injected from config.ini
 const params = new URLSearchParams(location.search);
 
 // title / branding
-document.title = UI.title || "Claude Sessions";
+document.title = UI.title || "Simple Agent Session Manager";
 document.addEventListener("DOMContentLoaded", () => {
-  const h1 = document.querySelector("h1"); if (h1) h1.textContent = UI.title || "Claude Sessions";
+  const h1 = document.querySelector("h1"); if (h1) h1.textContent = UI.title || "Simple Agent Session Manager";
 });
 
 // theme: auto follows the OS; light/dark force it
@@ -1537,7 +1537,7 @@ function render(data) {
       li.appendChild(big);
       li.appendChild(document.createTextNode("Nothing from the last 24h in this repository."));
     } else {
-      big.textContent = "No active Claude sessions";
+      big.textContent = "No active sessions";
       li.appendChild(big);
       li.appendChild(document.createTextNode("Start Claude Code in a project and it will show up here."));
     }
@@ -1576,7 +1576,7 @@ def main() -> int:
     httpd = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
     if NOTIFY_ENABLED:
         threading.Thread(target=notification_watcher, daemon=True).start()
-    print(f"Claude Sessions Dashboard  ->  http://{HOST}:{PORT}")
+    print(f"Simple Agent Session Manager  ->  http://{HOST}:{PORT}")
     print("Press Ctrl+C to stop.")
     try:
         httpd.serve_forever()

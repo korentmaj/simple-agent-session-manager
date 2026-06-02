@@ -1,18 +1,19 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs the Claude Sessions Dashboard for the current user (no admin required).
+    Installs Simple Agent Session Manager for the current user (no admin required).
 
 .DESCRIPTION
-    Sets up autostart at login via the Windows Startup folder and prints the
-    VS Code keybinding snippet. Does NOT modify any system or VS Code files.
+    Registers a hidden Task Scheduler logon job, prints the VS Code keybinding
+    snippet, and starts the server. Does not require admin and does not edit
+    your VS Code config.
 
 .PARAMETER Port
     TCP port the dashboard listens on. Default: 3456.
 
 .PARAMETER NoAutostart
-    Skip creating the Startup-folder launcher (useful if you prefer to start
-    the server manually or via a different mechanism).
+    Skip creating the autostart task (useful if you prefer to start the server
+    manually or via a different mechanism).
 
 .EXAMPLE
     .\install.ps1
@@ -31,13 +32,9 @@ $ErrorActionPreference = 'Stop'
 # ─── banner ───────────────────────────────────────────────────────────────────
 
 Write-Host ""
-Write-Host "╔══════════════════════════════════════════════════════════════╗" -ForegroundColor Cyan
-Write-Host "║        Claude Sessions Dashboard  —  local installer         ║" -ForegroundColor Cyan
-Write-Host "╠══════════════════════════════════════════════════════════════╣" -ForegroundColor Cyan
-Write-Host "║  A tiny, dependency-free, 100 % local dashboard for your     ║" -ForegroundColor Cyan
-Write-Host "║  Claude Code sessions. Reads only ~/.claude transcripts.     ║" -ForegroundColor Cyan
-Write-Host "║  Binds to localhost only. Sends nothing anywhere.            ║" -ForegroundColor Cyan
-Write-Host "╚══════════════════════════════════════════════════════════════╝" -ForegroundColor Cyan
+Write-Host "  Simple Agent Session Manager - local installer" -ForegroundColor Cyan
+Write-Host "  A tiny, dependency-free, 100% local dashboard for your Claude Code sessions." -ForegroundColor DarkGray
+Write-Host "  Reads ~/.claude transcripts only. Binds to localhost. Sends nothing anywhere." -ForegroundColor DarkGray
 Write-Host ""
 
 # ─── locate repo ──────────────────────────────────────────────────────────────
@@ -105,7 +102,7 @@ try {
 
 # ─── autostart via Task Scheduler ──────────────────────────────────────────────
 
-$TaskName = 'ClaudeSessionsDashboard'
+$TaskName = 'SimpleAgentSessionManager'
 $LauncherExe = if ($PythonwExe) { $PythonwExe } else { $PythonExe }
 
 if ($NoAutostart) {
@@ -113,16 +110,9 @@ if ($NoAutostart) {
 } else {
     Write-Host "[3/5] Setting up autostart (Task Scheduler, at logon, auto-restart)..." -ForegroundColor Green
 
-    # Remove a legacy Startup-folder launcher from older installs, if present.
-    $LegacyVbs = Join-Path ([Environment]::GetFolderPath('Startup')) 'claude-dashboard.vbs'
-    if (Test-Path $LegacyVbs) {
-        Remove-Item $LegacyVbs -ErrorAction SilentlyContinue
-        Write-Host "      Removed legacy Startup launcher (replaced by the task)." -ForegroundColor DarkGray
-    }
-
     # Non-default port → persist as a user env var so the task inherits it at logon.
     if ($Port -ne 3456) {
-        [Environment]::SetEnvironmentVariable('CLAUDE_DASHBOARD_PORT', "$Port", 'User')
+        [Environment]::SetEnvironmentVariable('SASM_PORT', "$Port", 'User')
     }
 
     $me = "$env:USERDOMAIN\$env:USERNAME"
@@ -130,7 +120,7 @@ if ($NoAutostart) {
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Claude Sessions Dashboard - local dashboard for Claude Code sessions. Starts hidden at logon.</Description>
+    <Description>Simple Agent Session Manager - local dashboard for Claude Code sessions. Starts hidden at logon.</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -176,7 +166,7 @@ if ($NoAutostart) {
 </Task>
 "@
 
-    $taskXmlPath = Join-Path $env:TEMP 'claude-dashboard-task.xml'
+    $taskXmlPath = Join-Path $env:TEMP 'sasm-task.xml'
     $taskXml | Out-File -FilePath $taskXmlPath -Encoding Unicode
     & schtasks /create /tn $TaskName /xml "$taskXmlPath" /f | Out-Null
     Remove-Item $taskXmlPath -ErrorAction SilentlyContinue
@@ -237,7 +227,7 @@ $psi.WorkingDirectory       = $RepoDir
 $psi.WindowStyle            = [System.Diagnostics.ProcessWindowStyle]::Hidden
 $psi.CreateNoWindow         = $true
 $psi.UseShellExecute        = $false
-$psi.EnvironmentVariables['CLAUDE_DASHBOARD_PORT'] = "$Port"
+$psi.EnvironmentVariables['SASM_PORT'] = "$Port"
 
 try {
     $proc = [System.Diagnostics.Process]::Start($psi)

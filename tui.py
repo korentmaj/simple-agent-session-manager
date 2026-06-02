@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Claude Sessions TUI
-===================
+Simple Agent Session Manager — TUI
+==================================
 
-A terminal-UI (TUI) front-end for the Claude Sessions dashboard.
+A terminal-UI (TUI) front-end for Simple Agent Session Manager.
 Reads the same session data as the web dashboard (server.py) and shows it
 as a live, colour-coded list that refreshes every 2 seconds.
 
@@ -67,7 +67,7 @@ from server import gather_sessions, resolve_active, open_session_in_terminal  # 
 
 # ── formatting helpers (mirrors server.py's JS fmtNum / fmtDur / relTime) ─────
 
-# Share the dashboard's configured context window (claude-dashboard.ini).
+# Share the dashboard's configured context window (config.ini).
 CONTEXT_LIMIT = getattr(server, "CONTEXT_LIMIT", 200_000)
 
 
@@ -192,7 +192,7 @@ def _render_frame(sessions: list[dict], cursor: int, status_filter: str,
         "finished": " [filter: finished]",
     }.get(status_filter, "")
     repo_label = f"  repo: {active_repo}" if active_repo else ""
-    header = (f"{_c(_CYAN, _BOLD)}Claude Sessions{_c(_RESET)}"
+    header = (f"{_c(_CYAN, _BOLD)}Simple Agent Session Manager{_c(_RESET)}"
               f"{_c(_GREY)}{filter_label}{repo_label}{_c(_RESET)}")
     ln(header)
     ln(_c(_GREY) + "─" * min(W, 72) + _c(_RESET))
@@ -593,7 +593,7 @@ def _resume(session: dict) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="tui.py",
-        description="Terminal UI for the Claude Sessions dashboard.",
+        description="Terminal UI for Simple Agent Session Manager.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
