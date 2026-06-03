@@ -115,7 +115,80 @@ try:
 except OSError:
     VERSION = "0"
 
+# Incremented when settings are saved from the UI, so open pages auto-reload
+# and pick up the new config.
+_CONFIG_GEN = 0
+
+# Which config keys the settings UI may change live (port/host need a restart).
+LIVE_KEYS = [
+    "theme", "title", "default_filter", "context_limit", "hours_back",
+    "poll_interval_secs", "show_finished", "max_sessions_per_repo", "preview_chars",
+    "notify", "notify_poll_secs", "notify_on", "notify_sound",
+    "editor", "terminal", "open_target", "answer_permission", "answer_timeout_secs",
+]
+
+
+def page_version() -> str:
+    """Version token the front-end watches; changes on file edit OR settings save."""
+    return f"{VERSION}.{_CONFIG_GEN}"
+
+
+def reload_config() -> None:
+    """Re-read config.ini into the live globals (everything except host/port)."""
+    global C, HOURS_BACK, POLL_MS, THEME, TITLE, CONTEXT_LIMIT, DEFAULT_FILTER, SHOW_FINISHED
+    global MAX_PER_DIR, PREVIEW_CHARS, NOTIFY_ENABLED, NOTIFY_POLL, NOTIFY_ON, NOTIFY_SOUND
+    global EDITOR, TERMINAL, OPEN_TARGET, ANSWER_PERMISSION, ANSWER_TIMEOUT
+    C = _load_config()
+    HOURS_BACK     = C.getfloat("hours_back", 24)
+    POLL_MS        = int(C.getfloat("poll_interval_secs", 2) * 1000)
+    THEME          = C.get("theme", "auto").strip().lower()
+    TITLE          = C.get("title", "Simple Agent Session Manager")
+    CONTEXT_LIMIT  = C.getint("context_limit", 200000)
+    DEFAULT_FILTER = C.get("default_filter", "").strip().lower()
+    SHOW_FINISHED  = C.getboolean("show_finished", True)
+    MAX_PER_DIR    = C.getint("max_sessions_per_repo", 5)
+    PREVIEW_CHARS  = C.getint("preview_chars", 240)
+    NOTIFY_ENABLED = C.getboolean("notify", True)
+    NOTIFY_POLL    = C.getfloat("notify_poll_secs", 4)
+    NOTIFY_ON      = {x.strip() for x in C.get("notify_on", "waiting").split(",") if x.strip()}
+    NOTIFY_SOUND   = C.getboolean("notify_sound", False)
+    EDITOR         = C.get("editor", "code")
+    TERMINAL       = C.get("terminal", "auto").strip().lower()
+    OPEN_TARGET    = C.get("open_target", "terminal").strip().lower()
+    ANSWER_PERMISSION = C.get("answer_permission", "acceptEdits")
+    ANSWER_TIMEOUT    = C.getfloat("answer_timeout_secs", 240)
+
+
+def save_config(updates: dict) -> bool:
+    """Write key=value updates into config.ini, preserving its comments."""
+    updates = {k: str(v).replace("\n", " ").replace("\r", " ")
+               for k, v in updates.items() if k in _DEFAULTS}
+    if not updates:
+        return False
+    path = os.environ.get("SASM_CONFIG") or str(Path(__file__).with_name("config.ini"))
+    try:
+        if os.path.exists(path):
+            lines = Path(path).read_text(encoding="utf-8").splitlines()
+        else:
+            lines = ["[dashboard]"]
+        seen = set()
+        for i, line in enumerate(lines):
+            m = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=)(.*)$", line)
+            if m and m.group(2) in updates:
+                lines[i] = f"{m.group(1)}{m.group(2)} = {updates[m.group(2)]}"
+                seen.add(m.group(2))
+        for key in (k for k in updates if k not in seen):
+            lines.append(f"{key} = {updates[key]}")
+        Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
 QUESTION_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
+# Beyond this many seconds without a write, a mid-tool/in-progress session is
+# treated as settled (so a crashed-mid-tool session doesn't show "working" forever).
+STALE_WORKING_SECS = 900
 
 # Per-transcript summaries are cached by file mtime so the 2s poll only re-parses
 # files that actually changed — full reads stay cheap even with large transcripts.
@@ -144,6 +217,14 @@ def _looks_like_question(content, text: str) -> bool:
                     and block.get("name") in QUESTION_TOOLS:
                 return True
     return text.rstrip().endswith("?")
+
+
+def _tool_names(content) -> list:
+    """Names of tool_use blocks in a message's content."""
+    if not isinstance(content, list):
+        return []
+    return [b.get("name") for b in content
+            if isinstance(b, dict) and b.get("type") == "tool_use"]
 
 
 def _extract_questions(content) -> list:
@@ -180,6 +261,8 @@ def summarize(path: Path) -> dict:
     last_role = None
     preview = ""
     is_question = False
+    pending_tool = False    # last assistant turn is mid-tool (stop_reason=tool_use) → working
+    pending_question = False  # last assistant turn is an AskUserQuestion/ExitPlanMode → waiting
     questions = []          # structured AskUserQuestion choices from the last turn
     context_tokens = 0      # size of the model's context on the last turn
     total_tokens = 0        # cumulative non-cached input+output across turns
@@ -226,9 +309,15 @@ def summarize(path: Path) -> dict:
                 text = _extract_text(content)
                 if text:
                     preview = text
-                is_question = _looks_like_question(content, text)
-                asked = _extract_questions(content)
-                questions = asked if asked else (questions if is_question else [])
+                stop = message.get("stop_reason")
+                tools = _tool_names(content)
+                pending_question = any(t in QUESTION_TOOLS for t in tools)
+                # stop_reason "tool_use" means the turn continues with a tool → still working
+                # (every mid-turn chunk carries it; only the final chunk is "end_turn").
+                pending_tool = (not pending_question) and (
+                    stop == "tool_use" or any(t not in QUESTION_TOOLS for t in tools))
+                is_question = pending_question or text.rstrip().endswith("?")
+                questions = _extract_questions(content)
                 usage = message.get("usage") or {}
                 inp = usage.get("input_tokens", 0) or 0
                 out = usage.get("output_tokens", 0) or 0
@@ -237,14 +326,17 @@ def summarize(path: Path) -> dict:
                 if inp or cache_r or cache_c:
                     context_tokens = inp + cache_r + cache_c
                 total_tokens += inp + out
-            else:                     # user spoke last ⇒ agent isn't waiting on a question
+            else:                     # a user prompt or a tool_result supersedes the above
                 is_question = False
+                pending_question = False
+                pending_tool = False
                 questions = []
 
     return {
         "cwd": cwd, "branch": branch, "title": title, "session_id": session_id,
         "first_ts": first_ts, "last_ts": last_ts, "last_role": last_role,
         "preview": preview[:PREVIEW_CHARS], "is_question": is_question,
+        "pending_tool": pending_tool, "pending_question": pending_question,
         "questions": questions,
         "context_tokens": context_tokens, "total_tokens": total_tokens,
         "msg_count": msg_count,
@@ -328,10 +420,15 @@ def gather_sessions() -> list[dict]:
                 continue
 
             last_ts = info["last_ts"] or mtime
-            if info["last_role"] == "assistant":
+            age = (now - mtime).total_seconds()      # seconds since the last write
+            if info.get("pending_question"):
+                status = "waiting"                   # asked you something → needs you
+            elif info.get("pending_tool") and age < STALE_WORKING_SECS:
+                status = "working"                   # mid-tool / mid-turn → actively working
+            elif info["last_role"] == "assistant":
                 status = "waiting" if info["is_question"] else "finished"
             elif info["last_role"] == "user":
-                status = "working"
+                status = "working" if age < STALE_WORKING_SECS else "finished"
             else:
                 status = "idle"
 
@@ -616,12 +713,15 @@ def notify(title: str, body: str) -> None:
 
 
 def notification_watcher():
-    """Poll sessions and toast whenever one newly flips to 'needs your answer'."""
+    """Poll sessions and toast whenever one newly flips to a notify-worthy state.
+
+    Reads NOTIFY_* globals each loop so settings changes apply live.
+    """
     prev, first = {}, True
     while True:
         try:
             sessions = {s["session_id"]: s for s in gather_sessions()}
-            if not first:
+            if not first and NOTIFY_ENABLED:
                 for sid, s in sessions.items():
                     st = s["status"]
                     if st in NOTIFY_ON and prev.get(sid) != st:
@@ -631,7 +731,7 @@ def notification_watcher():
             first = False
         except Exception:
             pass
-        time.sleep(NOTIFY_POLL)
+        time.sleep(max(1.0, NOTIFY_POLL))
 
 
 # ── HTTP server ───────────────────────────────────────────────────────────────
@@ -657,8 +757,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "pollMs": POLL_MS, "theme": THEME, "title": TITLE,
                 "contextLimit": CONTEXT_LIMIT, "defaultFilter": DEFAULT_FILTER,
                 "openTarget": OPEN_TARGET,
+                "cfg": {k: C.get(k, _DEFAULTS.get(k, "")) for k in LIVE_KEYS},
             })
-            page = PAGE.replace("__VERSION__", VERSION).replace("__CONFIG__", ui)
+            page = PAGE.replace("__VERSION__", page_version()).replace("__CONFIG__", ui)
             return self._send(200, "text/html; charset=utf-8", page.encode("utf-8"))
 
         if parsed.path == "/api/sessions":
@@ -675,7 +776,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/answer":
             return self._answer()
+        if parsed.path == "/config":
+            return self._save_config()
         return self._send(404, "text/plain", b"not found")
+
+    def _save_config(self):
+        global _CONFIG_GEN
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length else b""
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            body = {}
+        updates = body.get("updates", body)
+        if not isinstance(updates, dict):
+            updates = {}
+        ok = save_config(updates)
+        if ok:
+            reload_config()
+            _CONFIG_GEN += 1
+        self._send(200 if ok else 400, "application/json; charset=utf-8",
+                   json.dumps({"ok": ok, "version": page_version()}).encode("utf-8"))
 
     def _answer(self):
         try:
@@ -705,7 +829,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "active": active,
             "repos": repos,
             "now": datetime.now(timezone.utc).timestamp(),
-            "version": VERSION,
+            "version": page_version(),
             "sessions": shown,
         }
         self._send(200, "application/json; charset=utf-8",
@@ -1062,13 +1186,41 @@ PAGE = r"""<!DOCTYPE html>
     border: 2px solid color-mix(in srgb, #fff 40%, transparent); border-top-color: #fff;
     animation: spin .8s linear infinite; vertical-align: -2px; margin-right: 7px;
   }
+
+  /* header right cluster + settings form */
+  .head-right { display: flex; align-items: center; gap: 10px; }
+  .settings-grid { display: grid; grid-template-columns: 1fr auto; gap: 11px 14px; align-items: center; }
+  .settings-grid > label { font-size: 13px; color: var(--text); }
+  .settings-grid .ctl { justify-self: end; }
+  .settings-grid select,
+  .settings-grid input[type="number"],
+  .settings-grid input[type="text"] {
+    font-family: var(--font-sans); font-size: 13px; color: var(--text);
+    background: var(--surface-2); border: 1px solid var(--border);
+    border-radius: 7px; padding: 5px 9px; min-width: 130px;
+  }
+  .settings-grid input[type="text"] { min-width: 190px; }
+  .settings-grid select:focus,
+  .settings-grid input:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
+  .set-multi { display: flex; gap: 12px; }
+  .set-multi label { display: flex; align-items: center; gap: 5px; font-size: 12.5px; color: var(--text-dim); }
+  .switch { width: 38px; height: 22px; appearance: none; -webkit-appearance: none;
+    background: var(--border); border-radius: 11px; position: relative; cursor: pointer; transition: background .15s; }
+  .switch:checked { background: var(--accent); }
+  .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px;
+    border-radius: 50%; background: #fff; transition: left .15s; }
+  .switch:checked::after { left: 18px; }
+  .set-note { font-size: 11px; color: var(--text-dim); margin-top: 12px; line-height: 1.5; }
 </style>
 </head>
 <body>
 <header>
   <div class="top">
     <h1>Simple Agent Session Manager</h1>
-    <span class="live"><span class="dot"></span> live</span>
+    <div class="head-right">
+      <span class="live"><span class="dot"></span> live</span>
+      <button id="gear-btn" class="icon-btn" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg></button>
+    </div>
   </div>
   <div class="controls">
     <div class="select-wrap">
@@ -1417,6 +1569,106 @@ function closeModal() {
 }
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && modalOpen) closeModal(); });
 
+// ── settings panel (gear) ─────────────────────────────────────────────────────
+
+const SETTINGS_FIELDS = [
+  { k: "theme", label: "Theme", type: "select", opts: [["auto","auto"],["light","light"],["dark","dark"]] },
+  { k: "default_filter", label: "Default filter", type: "select", opts: [["","all"],["working","working"],["waiting","need you"],["finished","finished"]] },
+  { k: "open_target", label: "Resume opens", type: "select", opts: [["terminal","new terminal"],["window","focus editor window"]] },
+  { k: "terminal", label: "Terminal", type: "select", opts: [["auto","auto"],["powershell","powershell"],["wt","windows terminal"]] },
+  { k: "answer_permission", label: "Answer permission", type: "select", opts: [["default","default (safe)"],["acceptEdits","accept edits"],["bypassPermissions","bypass (careful)"]] },
+  { k: "notify", label: "Desktop notifications", type: "bool" },
+  { k: "notify_sound", label: "Notification sound", type: "bool" },
+  { k: "notify_on", label: "Notify on", type: "multi", opts: ["waiting","finished"] },
+  { k: "show_finished", label: "Show finished sessions", type: "bool" },
+  { k: "poll_interval_secs", label: "Refresh interval (s)", type: "number" },
+  { k: "hours_back", label: "Show sessions from last (h)", type: "number" },
+  { k: "context_limit", label: "Context bar scale (tokens)", type: "number" },
+  { k: "preview_chars", label: "Preview length (chars)", type: "number" },
+  { k: "max_sessions_per_repo", label: "Sessions per repo", type: "number" },
+  { k: "title", label: "Dashboard title", type: "text" },
+];
+
+function isTrue(v) { return ["true","1","yes","on"].includes(String(v).toLowerCase()); }
+
+function openSettings() {
+  modalOpen = true;
+  const cfg = UI.cfg || {};
+  const overlay = document.createElement("div");
+  overlay.className = "overlay";
+  overlay.addEventListener("click", (e) => { if (e.target === overlay) closeModal(); });
+  const modal = document.createElement("div");
+  modal.className = "modal";
+
+  const head = document.createElement("div"); head.className = "modal-head";
+  const ht = document.createElement("div");
+  const mt = document.createElement("div"); mt.className = "m-title"; mt.textContent = "Settings";
+  const ms = document.createElement("div"); ms.className = "m-sub"; ms.textContent = "Saved to config.ini — applies live";
+  ht.appendChild(mt); ht.appendChild(ms);
+  const close = iconBtn("✕", "Close", "modal-close", closeModal); close.classList.add("modal-close");
+  head.appendChild(ht); head.appendChild(close);
+
+  const bodyEl = document.createElement("div"); bodyEl.className = "modal-body";
+  const grid = document.createElement("div"); grid.className = "settings-grid";
+  const controls = {};
+  SETTINGS_FIELDS.forEach(f => {
+    const lab = document.createElement("label"); lab.textContent = f.label; grid.appendChild(lab);
+    const wrap = document.createElement("div"); wrap.className = "ctl";
+    let ctl;
+    if (f.type === "select") {
+      ctl = document.createElement("select");
+      f.opts.forEach(([val, txt]) => { const o = document.createElement("option"); o.value = val; o.textContent = txt; ctl.appendChild(o); });
+      ctl.value = cfg[f.k] != null ? String(cfg[f.k]) : "";
+    } else if (f.type === "bool") {
+      ctl = document.createElement("input"); ctl.type = "checkbox"; ctl.className = "switch"; ctl.checked = isTrue(cfg[f.k]);
+    } else if (f.type === "multi") {
+      ctl = document.createElement("div"); ctl.className = "set-multi"; ctl._boxes = [];
+      const cur = String(cfg[f.k] || "").split(",").map(x => x.trim());
+      f.opts.forEach(opt => {
+        const l = document.createElement("label");
+        const cb = document.createElement("input"); cb.type = "checkbox"; cb.value = opt; cb.checked = cur.includes(opt);
+        l.appendChild(cb); l.appendChild(document.createTextNode(opt === "waiting" ? "need you" : opt));
+        ctl.appendChild(l); ctl._boxes.push(cb);
+      });
+    } else if (f.type === "number") {
+      ctl = document.createElement("input"); ctl.type = "number"; ctl.value = cfg[f.k] != null ? cfg[f.k] : "";
+    } else {
+      ctl = document.createElement("input"); ctl.type = "text"; ctl.value = cfg[f.k] != null ? cfg[f.k] : "";
+    }
+    controls[f.k] = ctl; wrap.appendChild(ctl); grid.appendChild(wrap);
+  });
+  bodyEl.appendChild(grid);
+  const note = document.createElement("div"); note.className = "set-note";
+  note.textContent = "Port and host aren't editable here — change them in config.ini and restart the server.";
+  bodyEl.appendChild(note);
+
+  const foot = document.createElement("div"); foot.className = "modal-foot";
+  const hint = document.createElement("div"); hint.className = "hint"; hint.textContent = "Changes save to config.ini";
+  const save = document.createElement("button"); save.className = "send-btn"; save.textContent = "Save";
+  foot.appendChild(hint); foot.appendChild(save);
+
+  save.addEventListener("click", () => {
+    const updates = {};
+    SETTINGS_FIELDS.forEach(f => {
+      const c = controls[f.k];
+      if (f.type === "bool") updates[f.k] = c.checked ? "true" : "false";
+      else if (f.type === "multi") updates[f.k] = c._boxes.filter(b => b.checked).map(b => b.value).join(",");
+      else updates[f.k] = String(c.value).trim();
+    });
+    save.disabled = true; save.textContent = "Saving…";
+    fetch("/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ updates }) })
+      .then(r => r.json()).then(res => {
+        if (res.ok) { hint.textContent = "Saved — reloading…"; setTimeout(() => { modalOpen = false; location.reload(); }, 400); }
+        else { save.disabled = false; save.textContent = "Save"; hint.textContent = "Save failed."; }
+      }).catch(() => { save.disabled = false; save.textContent = "Save"; hint.textContent = "Network error."; });
+  });
+
+  modal.appendChild(head); modal.appendChild(bodyEl); modal.appendChild(foot);
+  overlay.appendChild(modal);
+  document.getElementById("modal-root").appendChild(overlay);
+}
+document.getElementById("gear-btn").addEventListener("click", openSettings);
+
 function setFilter(value) {
   statusFilter = (statusFilter === value) ? "" : value;   // click active chip → clear
   const p = new URLSearchParams(location.search);
@@ -1560,8 +1812,20 @@ function refresh() {
     .catch(() => {});
 }
 
-refresh();
-setInterval(refresh, UI.pollMs || 2000);
+// Polling pauses when the tab is hidden — zero CPU/network while you're away.
+let _pollTimer = null;
+function startPolling() {
+  if (_pollTimer) return;
+  refresh();
+  _pollTimer = setInterval(refresh, UI.pollMs || 2000);
+}
+function stopPolling() {
+  if (_pollTimer) { clearInterval(_pollTimer); _pollTimer = null; }
+}
+document.addEventListener("visibilitychange", () => {
+  document.hidden ? stopPolling() : startPolling();
+});
+startPolling();
 </script>
 </body>
 </html>"""
@@ -1574,8 +1838,8 @@ def main() -> int:
         print(f"warning: {PROJECTS_DIR} not found — is Claude Code installed?",
               file=sys.stderr)
     httpd = ThreadingHTTPServer((HOST, PORT), DashboardHandler)
-    if NOTIFY_ENABLED:
-        threading.Thread(target=notification_watcher, daemon=True).start()
+    # Always run the watcher; it checks NOTIFY_ENABLED each loop so the toggle is live.
+    threading.Thread(target=notification_watcher, daemon=True).start()
     print(f"Simple Agent Session Manager  ->  http://{HOST}:{PORT}")
     print("Press Ctrl+C to stop.")
     try:
