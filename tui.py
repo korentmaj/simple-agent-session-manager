@@ -112,11 +112,16 @@ def rel_time(mtime: float, now: float) -> str:
     return f"{round(s / 86400)}d ago"
 
 
-def ctx_bar(tokens: int, width: int = 10) -> str:
-    """Render a mini ASCII progress bar for context usage."""
+def ctx_bar(tokens: int, width: int = 10, limit: int = 0) -> str:
+    """Render a mini ASCII progress bar for context usage.
+
+    *limit* lets a session override the scale (Codex reports its own context
+    window); 0 falls back to the global CONTEXT_LIMIT.
+    """
     if not tokens:
         return " " * width
-    filled = min(width, round((tokens / CONTEXT_LIMIT) * width))
+    scale = limit or CONTEXT_LIMIT
+    filled = min(width, round((tokens / scale) * width))
     return "█" * filled + "░" * (width - filled)
 
 
@@ -245,9 +250,14 @@ def _render_session_row(lines: list[str], idx: int, s: dict,
     repo     = s.get("repo", "")
     worktree = "  ⎇ worktree" if s.get("worktree") else ""
 
+    # Tag non-Claude sources (e.g. Codex, which is read-only) so the list is legible.
+    is_codex = s.get("agent", "claude") != "claude"
+    tag      = f"{_c(_CYAN)}codex{_c(_GREY)}  " if is_codex else ""
+    tag_raw  = "codex  " if is_codex else ""
+
     # Reserve space: " N ⟳ " = 5 chars prefix, repo+time right-aligned
-    right    = f"{_c(_GREY)}{repo}  {rtime}{worktree}{_c(_RESET)}"
-    right_raw= f"{repo}  {rtime}{worktree}"
+    right    = f"{_c(_GREY)}{tag}{repo}  {rtime}{worktree}{_c(_RESET)}"
+    right_raw= f"{tag_raw}{repo}  {rtime}{worktree}"
 
     max_title = max(8, W - 6 - len(right_raw) - (len(branch) + 3 if show_branch else 0))
     if len(title) > max_title:
@@ -268,7 +278,7 @@ def _render_session_row(lines: list[str], idx: int, s: dict,
     dur    = s.get("duration_secs",  0)
     msgs   = s.get("msg_count",      0)
 
-    bar    = ctx_bar(ctx, width=8) if ctx else ""
+    bar    = ctx_bar(ctx, width=8, limit=s.get("context_limit", 0)) if ctx else ""
     stats_parts: list[str] = []
     if ctx:
         stats_parts.append(f"{bar} {fmt_num(ctx)} ctx")
@@ -575,6 +585,8 @@ def _interactive_loop(args: argparse.Namespace) -> None:
 
 def _resume(session: dict) -> None:
     """Resume a session in a new terminal window (fire-and-forget)."""
+    if session.get("agent", "claude") != "claude":
+        return  # non-Claude sources (e.g. Codex) are read-only — nothing to resume
     sid  = session["session_id"]
     cwd  = session.get("cwd", "")
     root = session.get("root", "")

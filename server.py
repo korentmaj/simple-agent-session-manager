@@ -55,6 +55,11 @@ from pathlib import Path
 CLAUDE_DIR   = Path.home() / ".claude"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 
+# Codex (OpenAI) writes one rollout transcript per session under a date tree.
+# Used by the `codex` CLI and the Codex VS Code extension (`~/.codex`).
+CODEX_DIR          = Path.home() / ".codex"
+CODEX_SESSIONS_DIR = CODEX_DIR / "sessions"
+
 # Built-in defaults. Every key can be set in `config.ini` ([dashboard] section,
 # next to this file) or overridden by an env var SASM_<KEY> (uppercase).
 # Precedence: env var  >  config file  >  these defaults.
@@ -65,7 +70,19 @@ _DEFAULTS = {
     "notify": "true", "notify_poll_secs": "4", "notify_on": "waiting", "notify_sound": "false",
     "editor": "code", "terminal": "auto", "open_target": "terminal",
     "answer_permission": "acceptEdits", "answer_timeout_secs": "240",
+    "sources": "claude",
 }
+
+
+def _parse_sources(raw: str) -> set:
+    """Parse the comma-separated `sources` setting into a normalized set.
+
+    Recognized: 'claude', 'codex'. Falls back to {'claude'} if nothing valid is
+    given, so the dashboard never ends up with no source to read.
+    """
+    vals = {x.strip().lower() for x in (raw or "").split(",") if x.strip()}
+    vals &= {"claude", "codex"}
+    return vals or {"claude"}
 
 
 def _load_config():
@@ -107,6 +124,7 @@ TERMINAL       = C.get("terminal", "auto").strip().lower()
 OPEN_TARGET    = C.get("open_target", "terminal").strip().lower()
 ANSWER_PERMISSION = C.get("answer_permission", "acceptEdits")
 ANSWER_TIMEOUT    = C.getfloat("answer_timeout_secs", 240)
+SOURCES        = _parse_sources(C.get("sources", "claude"))
 
 # Bumps whenever this file changes; an already-open page auto-reloads when it
 # notices the server is newer, so you never stare at a stale UI again.
@@ -125,6 +143,7 @@ LIVE_KEYS = [
     "poll_interval_secs", "show_finished", "max_sessions_per_repo", "preview_chars",
     "notify", "notify_poll_secs", "notify_on", "notify_sound",
     "editor", "terminal", "open_target", "answer_permission", "answer_timeout_secs",
+    "sources",
 ]
 
 
@@ -137,7 +156,7 @@ def reload_config() -> None:
     """Re-read config.ini into the live globals (everything except host/port)."""
     global C, HOURS_BACK, POLL_MS, THEME, TITLE, CONTEXT_LIMIT, DEFAULT_FILTER, SHOW_FINISHED
     global MAX_PER_DIR, PREVIEW_CHARS, NOTIFY_ENABLED, NOTIFY_POLL, NOTIFY_ON, NOTIFY_SOUND
-    global EDITOR, TERMINAL, OPEN_TARGET, ANSWER_PERMISSION, ANSWER_TIMEOUT
+    global EDITOR, TERMINAL, OPEN_TARGET, ANSWER_PERMISSION, ANSWER_TIMEOUT, SOURCES
     C = _load_config()
     HOURS_BACK     = C.getfloat("hours_back", 24)
     POLL_MS        = int(C.getfloat("poll_interval_secs", 2) * 1000)
@@ -157,6 +176,7 @@ def reload_config() -> None:
     OPEN_TARGET    = C.get("open_target", "terminal").strip().lower()
     ANSWER_PERMISSION = C.get("answer_permission", "acceptEdits")
     ANSWER_TIMEOUT    = C.getfloat("answer_timeout_secs", 240)
+    SOURCES        = _parse_sources(C.get("sources", "claude"))
 
 
 def save_config(updates: dict) -> bool:
@@ -343,8 +363,15 @@ def summarize(path: Path) -> dict:
     }
 
 
-def get_summary(path: Path):
-    """Cached wrapper around summarize(); re-parses only when the file changed."""
+def get_summary(path: Path, summarizer=None):
+    """Cached wrapper around a summarizer; re-parses only when the file changed.
+
+    *summarizer* picks the per-source parser (Claude `summarize` by default,
+    `summarize_codex` for Codex rollouts). Claude and Codex transcripts live in
+    separate directories, so caching both by absolute path never collides.
+    """
+    if summarizer is None:
+        summarizer = summarize
     key = str(path)
     try:
         mtime = path.stat().st_mtime
@@ -354,10 +381,172 @@ def get_summary(path: Path):
         cached = _SUMMARY_CACHE.get(key)
         if cached and cached[0] == mtime:
             return cached[1]
-    summary = summarize(path)
+    summary = summarizer(path)
     with _CACHE_LOCK:
         _SUMMARY_CACHE[key] = (mtime, summary)
     return summary
+
+
+# ── Codex source (read-only) ──────────────────────────────────────────────────
+#
+# Codex (the `codex` CLI and the Codex VS Code extension) records one rollout
+# transcript per session under ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl.
+# Each line is {timestamp, type, payload}. We map its schema onto the same
+# summary dict the Claude parser returns, so the rest of the server treats both
+# sources uniformly. Codex sessions are surfaced read-only (no resume/answer).
+
+def _codex_text(content) -> str:
+    """Concatenate the text of a Codex message's content blocks."""
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = [b.get("text", "") for b in content
+                 if isinstance(b, dict) and b.get("type") in ("input_text", "output_text")]
+        return "\n".join(p for p in parts if p).strip()
+    return ""
+
+
+def _codex_thread_names() -> dict:
+    """Map Codex session id → human thread name from session_index.jsonl (best effort)."""
+    out = {}
+    try:
+        with open(CODEX_DIR / "session_index.jsonl", "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if obj.get("id") and obj.get("thread_name"):
+                    out[obj["id"]] = obj["thread_name"]
+    except OSError:
+        pass
+    return out
+
+
+def summarize_codex(path: Path) -> dict:
+    """Full parse of one Codex rollout → the same shape `summarize()` returns.
+
+    Status signals mirror the Claude parser: the assistant's terminal text marks
+    a finished/waiting turn, an open tool call marks active work, and a trailing
+    user message marks a turn the agent hasn't answered yet. Bookkeeping lines
+    (token_count, turn_context, reasoning) never change the status.
+    """
+    cwd = branch = session_id = None
+    first_ts = last_ts = None
+    last_role = None
+    preview = ""
+    first_user_text = ""
+    is_question = False
+    pending_tool = False         # an assistant tool call is the most recent action
+    msg_count = 0
+    context_tokens = total_tokens = 0
+    context_limit = 0
+    open_calls = set()           # tool call_ids still awaiting their *_output
+
+    with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            typ = obj.get("type")
+            payload = obj.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+
+            stamp = obj.get("timestamp", "")
+            if stamp:
+                try:
+                    dt = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                    if first_ts is None:
+                        first_ts = dt
+                    last_ts = dt
+                except ValueError:
+                    pass
+
+            if typ == "session_meta":
+                cwd = cwd or payload.get("cwd")
+                session_id = session_id or payload.get("id")
+                git = payload.get("git") or {}
+                branch = branch or git.get("branch")
+                continue
+
+            if typ == "turn_context":
+                cwd = cwd or payload.get("cwd")
+                continue
+
+            if typ == "event_msg":
+                pt = payload.get("type")
+                if pt == "token_count":
+                    info = payload.get("info") or {}
+                    last = info.get("last_token_usage") or {}
+                    tot = info.get("total_token_usage") or {}
+                    if last.get("input_tokens"):
+                        context_tokens = last.get("input_tokens") or 0
+                    if tot.get("total_tokens"):
+                        total_tokens = tot.get("total_tokens") or 0
+                    if info.get("model_context_window"):
+                        context_limit = info.get("model_context_window") or 0
+                elif pt == "agent_message":
+                    # Assistant's terminal text for a turn. Counted via the paired
+                    # response_item:message below, so only update status/preview here.
+                    msg = (payload.get("message") or "").strip()
+                    if msg:
+                        preview = msg
+                        is_question = msg.rstrip().endswith("?")
+                    last_role = "assistant"
+                    pending_tool = False
+                elif pt == "turn_aborted":
+                    pending_tool = False
+                continue
+
+            if typ != "response_item":
+                continue
+
+            pt = payload.get("type")
+            if pt == "message":
+                role = payload.get("role")
+                if role not in ("user", "assistant"):
+                    continue           # developer/system context injections aren't turns
+                text = _codex_text(payload.get("content"))
+                msg_count += 1
+                last_role = role
+                pending_tool = False
+                if role == "assistant":
+                    if text:
+                        preview = text
+                    is_question = text.rstrip().endswith("?")
+                else:
+                    is_question = False
+                    if not first_user_text and text and text[:1] not in ("#", "<"):
+                        first_user_text = text
+            elif pt in ("function_call", "custom_tool_call"):
+                cid = payload.get("call_id")
+                if cid:
+                    open_calls.add(cid)
+                last_role = "assistant"
+                pending_tool = True
+                is_question = False
+            elif pt in ("function_call_output", "custom_tool_call_output"):
+                open_calls.discard(payload.get("call_id"))
+                last_role = "assistant"
+                pending_tool = True       # mid-turn: agent will act again after the result
+            # reasoning / ghost_snapshot / images → ignored for status
+
+    title = ""
+    if first_user_text:
+        title = first_user_text.splitlines()[0][:80].strip()
+
+    return {
+        "cwd": cwd, "branch": branch, "title": title, "session_id": session_id,
+        "first_ts": first_ts, "last_ts": last_ts, "last_role": last_role,
+        "preview": preview[:PREVIEW_CHARS], "is_question": is_question,
+        "pending_tool": pending_tool, "pending_question": False,
+        "questions": [],
+        "context_tokens": context_tokens, "total_tokens": total_tokens,
+        "context_limit": context_limit,
+        "msg_count": msg_count,
+    }
 
 
 # ── path helpers ──────────────────────────────────────────────────────────────
@@ -387,11 +576,56 @@ def is_worktree(cwd: str) -> bool:
 
 # ── session gathering ─────────────────────────────────────────────────────────
 
-def gather_sessions() -> list[dict]:
-    now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(hours=HOURS_BACK)
-    sessions: list[dict] = []
+def _build_session(info: dict, mtime: datetime, now: datetime,
+                   fallback_id: str, agent: str):
+    """Turn a parsed summary into a session card dict, or None if it's filtered out.
 
+    Status classification is identical across sources; Codex simply never sets
+    `pending_question` (it has no structured question tool).
+    """
+    last_ts = info["last_ts"] or mtime
+    age = (now - mtime).total_seconds()          # seconds since the last write
+    if info.get("pending_question"):
+        status = "waiting"                       # asked you something → needs you
+    elif info.get("pending_tool") and age < STALE_WORKING_SECS:
+        status = "working"                       # mid-tool / mid-turn → actively working
+    elif info["last_role"] == "assistant":
+        status = "waiting" if info["is_question"] else "finished"
+    elif info["last_role"] == "user":
+        status = "working" if age < STALE_WORKING_SECS else "finished"
+    else:
+        status = "idle"
+
+    if status == "finished" and not SHOW_FINISHED:
+        return None
+
+    duration = 0
+    if info["first_ts"] and info["last_ts"]:
+        duration = max(0, (info["last_ts"] - info["first_ts"]).total_seconds())
+
+    return {
+        "cwd":            info["cwd"],
+        "root":           os.path.normpath(repo_root_of(info["cwd"])),
+        "repo":           repo_name_of(info["cwd"]),
+        "branch":         info["branch"] or "",
+        "title":          info["title"] or repo_name_of(info["cwd"]),
+        "worktree":       is_worktree(info["cwd"]),
+        "status":         status,
+        "agent":          agent,
+        "preview":        info["preview"],
+        "mtime":          last_ts.timestamp(),
+        "session_id":     info["session_id"] or fallback_id,
+        "context_tokens": info["context_tokens"],
+        "total_tokens":   info["total_tokens"],
+        "context_limit":  info.get("context_limit", 0) or 0,
+        "duration_secs":  int(duration),
+        "msg_count":      info["msg_count"],
+        "questions":      info.get("questions", []),
+    }
+
+
+def _gather_claude(now: datetime, cutoff: datetime) -> list[dict]:
+    sessions: list[dict] = []
     if not PROJECTS_DIR.exists():
         return sessions
 
@@ -419,43 +653,65 @@ def gather_sessions() -> list[dict]:
             if not info or not info["cwd"] or info["last_role"] is None:
                 continue
 
-            last_ts = info["last_ts"] or mtime
-            age = (now - mtime).total_seconds()      # seconds since the last write
-            if info.get("pending_question"):
-                status = "waiting"                   # asked you something → needs you
-            elif info.get("pending_tool") and age < STALE_WORKING_SECS:
-                status = "working"                   # mid-tool / mid-turn → actively working
-            elif info["last_role"] == "assistant":
-                status = "waiting" if info["is_question"] else "finished"
-            elif info["last_role"] == "user":
-                status = "working" if age < STALE_WORKING_SECS else "finished"
-            else:
-                status = "idle"
+            card = _build_session(info, mtime, now, transcript.stem, "claude")
+            if card:
+                sessions.append(card)
+    return sessions
 
-            if status == "finished" and not SHOW_FINISHED:
+
+def _gather_codex(now: datetime, cutoff: datetime) -> list[dict]:
+    """Read Codex rollouts (read-only). Newest first, capped per repo like Claude."""
+    sessions: list[dict] = []
+    if not CODEX_SESSIONS_DIR.exists():
+        return sessions
+
+    files = []
+    try:
+        for path in CODEX_SESSIONS_DIR.rglob("rollout-*.jsonl"):
+            try:
+                files.append((path.stat().st_mtime, path))
+            except OSError:
                 continue
+    except OSError:
+        return sessions
+    files.sort(reverse=True)             # newest first across the whole date tree
 
-            duration = 0
-            if info["first_ts"] and info["last_ts"]:
-                duration = max(0, (info["last_ts"] - info["first_ts"]).total_seconds())
+    names = _codex_thread_names()
+    per_repo: dict[str, int] = {}
+    for mtime_raw, path in files:
+        mtime = datetime.fromtimestamp(mtime_raw, tz=timezone.utc)
+        if mtime < cutoff:
+            break                        # the rest are older still (sorted)
 
-            sessions.append({
-                "cwd":            info["cwd"],
-                "root":           os.path.normpath(repo_root_of(info["cwd"])),
-                "repo":           repo_name_of(info["cwd"]),
-                "branch":         info["branch"] or "",
-                "title":          info["title"] or repo_name_of(info["cwd"]),
-                "worktree":       is_worktree(info["cwd"]),
-                "status":         status,
-                "preview":        info["preview"],
-                "mtime":          last_ts.timestamp(),
-                "session_id":     info["session_id"] or transcript.stem,
-                "context_tokens": info["context_tokens"],
-                "total_tokens":   info["total_tokens"],
-                "duration_secs":  int(duration),
-                "msg_count":      info["msg_count"],
-                "questions":      info.get("questions", []),
-            })
+        try:
+            info = get_summary(path, summarize_codex)
+        except OSError:
+            continue
+        if not info or not info["cwd"] or info["last_role"] is None:
+            continue
+
+        root = os.path.normpath(repo_root_of(info["cwd"]))
+        if per_repo.get(root, 0) >= MAX_PER_DIR:
+            continue                     # already have enough recent sessions for this repo
+
+        if info.get("session_id") in names:
+            info = {**info, "title": names[info["session_id"]]}
+        card = _build_session(info, mtime, now, path.stem, "codex")
+        if card:
+            per_repo[root] = per_repo.get(root, 0) + 1
+            sessions.append(card)
+    return sessions
+
+
+def gather_sessions() -> list[dict]:
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(hours=HOURS_BACK)
+    sessions: list[dict] = []
+
+    if "claude" in SOURCES:
+        sessions += _gather_claude(now, cutoff)
+    if "codex" in SOURCES:
+        sessions += _gather_codex(now, cutoff)
 
     priority = {"working": 0, "waiting": 1, "finished": 2, "idle": 3}
     sessions.sort(key=lambda s: (priority.get(s["status"], 9), -s["mtime"]))
@@ -635,6 +891,8 @@ def answer_session(session_id: str, text: str) -> dict:
     match = find_session(gather_sessions(), session_id)
     if not match:
         return {"ok": False, "error": "unknown session"}
+    if match.get("agent", "claude") != "claude":
+        return {"ok": False, "error": "this source is read-only"}
     workdir = match["cwd"] if os.path.isdir(match["cwd"]) else match["root"]
 
     with _ANSWERING_LOCK:
@@ -756,7 +1014,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             ui = json.dumps({
                 "pollMs": POLL_MS, "theme": THEME, "title": TITLE,
                 "contextLimit": CONTEXT_LIMIT, "defaultFilter": DEFAULT_FILTER,
-                "openTarget": OPEN_TARGET,
+                "openTarget": OPEN_TARGET, "sourcesMulti": len(SOURCES) > 1,
                 "cfg": {k: C.get(k, _DEFAULTS.get(k, "")) for k in LIVE_KEYS},
             })
             page = PAGE.replace("__VERSION__", page_version()).replace("__CONFIG__", ui)
@@ -843,7 +1101,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if session_id:                       # resume the session in a new terminal
             match = find_session(sessions, session_id)
             ok = False
-            if match:
+            if match and match.get("agent", "claude") == "claude":   # Codex is read-only
                 workdir = match["cwd"] if os.path.isdir(match["cwd"]) else match["root"]
                 ok = open_session_in_terminal(session_id, workdir, match["repo"])
         elif path:                           # legacy: just focus the repo window
@@ -1056,6 +1314,13 @@ PAGE = r"""<!DOCTYPE html>
     padding: 1px 7px; border-radius: 20px;
     font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   }
+  .agent-badge {
+    flex-shrink: 0; font-size: 9.5px; font-weight: 700; letter-spacing: .04em;
+    text-transform: uppercase; padding: 1px 6px; border-radius: 20px;
+    border: 1px solid var(--border); color: var(--text-dim);
+    background: var(--surface-2);
+  }
+  .agent-badge.codex { color: #10a37f; border-color: #10a37f55; background: #10a37f1a; }
   .meta { font-size: 12px; margin-top: 3px; color: var(--text-dim); }
   .meta .label { font-weight: 600; }
   .label.waiting  { color: var(--waiting); }
@@ -1338,9 +1603,12 @@ function statChip(key, value) {
 }
 
 function buildCard(s, now) {
+  const isCodex = s.agent === "codex";    // Codex sessions are surfaced read-only
   const li = document.createElement("li");
-  li.className = "card " + s.status;
-  li.title = s.status === "waiting" ? "Answer this session" : "Resume this session in a terminal";
+  li.className = "card " + s.status + (isCodex ? " readonly" : "");
+  li.title = isCodex
+    ? "Codex session (read-only)"
+    : (s.status === "waiting" ? "Answer this session" : "Resume this session in a terminal");
 
   const ico = document.createElement("div");
   ico.className = "status-ico";
@@ -1357,6 +1625,12 @@ function buildCard(s, now) {
   title.className = "title";
   title.textContent = s.title;            // textContent ⇒ no HTML injection
   titleRow.appendChild(title);
+  if (isCodex || UI.sourcesMulti) {       // badge the source when more than one is shown
+    const badge = document.createElement("span");
+    badge.className = "agent-badge" + (isCodex ? " codex" : "");
+    badge.textContent = isCodex ? "Codex" : "Claude";
+    titleRow.appendChild(badge);
+  }
   if (s.branch && s.branch !== "main" && s.branch !== "master") {
     const br = document.createElement("span");
     br.className = "branch";
@@ -1391,7 +1665,8 @@ function buildCard(s, now) {
     ctx.title = s.context_tokens.toLocaleString() + " tokens in context";
     const bar = document.createElement("span"); bar.className = "ctxbar";
     const fill = document.createElement("i");
-    fill.style.width = Math.min(100, (s.context_tokens / CONTEXT_LIMIT) * 100) + "%";
+    const limit = s.context_limit || CONTEXT_LIMIT;   // Codex reports its own window
+    fill.style.width = Math.min(100, (s.context_tokens / limit) * 100) + "%";
     bar.appendChild(fill);
     const lbl = document.createElement("span"); lbl.textContent = fmtNum(s.context_tokens) + " ctx";
     ctx.appendChild(bar); ctx.appendChild(lbl);
@@ -1403,27 +1678,6 @@ function buildCard(s, now) {
   if (stats.children.length) body.appendChild(stats);
 
   const isWaiting = s.status === "waiting";
-  const primary = document.createElement("button");
-  primary.className = "open-btn" + (isWaiting ? " answer-btn" : "");
-  primary.textContent = isWaiting ? "Answer here" : "Resume";
-
-  const resume = () => {
-    primary.textContent = "Opening…";
-    const url = UI.openTarget === "window"
-      ? "/open?path=" + encodeURIComponent(s.root || s.cwd)
-      : "/open?id=" + encodeURIComponent(s.session_id);
-    fetch(url)
-      .then(r => r.json())
-      .then(res => {
-        primary.textContent = res.ok ? "Opened" : "Failed";
-        primary.classList.toggle("ok", res.ok);
-        setTimeout(() => { primary.textContent = "Resume"; primary.classList.remove("ok"); }, 1800);
-      })
-      .catch(() => { primary.textContent = "Error";
-                     setTimeout(() => { primary.textContent = "Resume"; }, 1800); });
-  };
-  const primaryAction = isWaiting ? () => openAnswerModal(s) : resume;
-  primary.addEventListener("click", (e) => { e.stopPropagation(); primaryAction(); });
 
   const isPinned = pinned.has(s.session_id);
   const isArch = archived.has(s.session_id);
@@ -1433,10 +1687,35 @@ function buildCard(s, now) {
       isPinned ? "pinned" : "", () => togglePin(s.session_id)));
   actions.appendChild(iconBtn(isArch ? ICONS.unarchive : ICONS.archive,
       isArch ? "Unarchive" : "Archive", "", () => toggleArchive(s.session_id)));
-  actions.appendChild(primary);
+
+  // Codex is read-only: keep pin/archive, drop Resume/Answer and the card click.
+  if (!isCodex) {
+    const primary = document.createElement("button");
+    primary.className = "open-btn" + (isWaiting ? " answer-btn" : "");
+    primary.textContent = isWaiting ? "Answer here" : "Resume";
+
+    const resume = () => {
+      primary.textContent = "Opening…";
+      const url = UI.openTarget === "window"
+        ? "/open?path=" + encodeURIComponent(s.root || s.cwd)
+        : "/open?id=" + encodeURIComponent(s.session_id);
+      fetch(url)
+        .then(r => r.json())
+        .then(res => {
+          primary.textContent = res.ok ? "Opened" : "Failed";
+          primary.classList.toggle("ok", res.ok);
+          setTimeout(() => { primary.textContent = "Resume"; primary.classList.remove("ok"); }, 1800);
+        })
+        .catch(() => { primary.textContent = "Error";
+                       setTimeout(() => { primary.textContent = "Resume"; }, 1800); });
+    };
+    const primaryAction = isWaiting ? () => openAnswerModal(s) : resume;
+    primary.addEventListener("click", (e) => { e.stopPropagation(); primaryAction(); });
+    actions.appendChild(primary);
+    li.addEventListener("click", primaryAction);
+  }
 
   if (isPinned) li.classList.add("pinned");
-  li.addEventListener("click", primaryAction);
 
   li.appendChild(ico);
   li.appendChild(body);
@@ -1573,6 +1852,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && modalOpe
 
 const SETTINGS_FIELDS = [
   { k: "theme", label: "Theme", type: "select", opts: [["auto","auto"],["light","light"],["dark","dark"]] },
+  { k: "sources", label: "Session sources", type: "multi", opts: ["claude","codex"] },
   { k: "default_filter", label: "Default filter", type: "select", opts: [["","all"],["working","working"],["waiting","need you"],["finished","finished"]] },
   { k: "open_target", label: "Resume opens", type: "select", opts: [["terminal","new terminal"],["window","focus editor window"]] },
   { k: "terminal", label: "Terminal", type: "select", opts: [["auto","auto"],["powershell","powershell"],["wt","windows terminal"]] },
@@ -1627,7 +1907,8 @@ function openSettings() {
       f.opts.forEach(opt => {
         const l = document.createElement("label");
         const cb = document.createElement("input"); cb.type = "checkbox"; cb.value = opt; cb.checked = cur.includes(opt);
-        l.appendChild(cb); l.appendChild(document.createTextNode(opt === "waiting" ? "need you" : opt));
+        const MULTI_LABELS = { waiting: "need you", claude: "Claude Code", codex: "Codex" };
+        l.appendChild(cb); l.appendChild(document.createTextNode(MULTI_LABELS[opt] || opt));
         ctl.appendChild(l); ctl._boxes.push(cb);
       });
     } else if (f.type === "number") {

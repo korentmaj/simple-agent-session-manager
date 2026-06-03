@@ -5,7 +5,8 @@
 # Simple Agent Session Manager
 
 A small local dashboard (and a TUI) for keeping track of your
-[Claude Code](https://claude.com/claude-code) sessions. When you've got a few
+[Claude Code](https://claude.com/claude-code) and
+[Codex](https://developers.openai.com/codex) sessions. When you've got a few
 running across different projects, it shows you which ones are working, which
 finished, and which are sitting there waiting for an answer - scoped to whatever
 repo you're in.
@@ -25,9 +26,14 @@ So this is that, kept simple. Claude Code already writes everything to local
 transcripts; this just reads them and puts a small view on top. Other people
 have probably built something like it - I figured, shit, why not share mine.
 
-It's Claude-only (it works with the `claude` CLI and the VS Code extension,
-since that's what I use). If you want to turn it into a real VS Code extension,
-go for it - PRs welcome, and per the GPL anything you ship has to stay open.
+It started Claude-only and that's still the core (it works with the `claude`
+CLI and the VS Code extension). [Codex](https://developers.openai.com/codex)
+sessions are supported too, read-only: Codex writes its own transcripts to
+`~/.codex/sessions`, so the same view reads them and shows live status and
+stats - it just doesn't resume or answer them (Claude does both). You pick which
+sources to show when you install, or later in the settings panel. If you want to
+turn it into a real VS Code extension, go for it - PRs welcome, and per the GPL
+anything you ship has to stay open.
 
 ## What it does
 
@@ -39,6 +45,8 @@ go for it - PRs welcome, and per the GPL anything you ship has to stay open.
 - Pin the ones you care about, archive the rest.
 - Shows per-session stats: context size, tokens used, runtime, message count.
 - Has a keyboard-driven TUI if you'd rather stay in the terminal.
+- Shows Claude Code and/or Codex sessions in one list, each tagged by source
+  (Codex is read-only — status and stats, no resume/answer).
 - Works over VS Code Remote-SSH too — run it on the remote box (see [REMOTE.md](REMOTE.md)).
 - Reads your transcripts read-only. No network, no telemetry, no dependencies.
 
@@ -46,6 +54,10 @@ go for it - PRs welcome, and per the GPL anything you ship has to stay open.
 
 Python 3.8+ and [Claude Code](https://claude.com/claude-code) with the `claude`
 CLI on your `PATH`. That's it - the server is pure standard library.
+
+For Codex sessions, nothing extra is required: if you use Codex (the `codex` CLI
+or the VS Code extension) it already writes transcripts to `~/.codex/sessions`,
+and the dashboard just reads them. Enable it at install time or in settings.
 
 ## Quick start
 
@@ -71,7 +83,11 @@ to the current window's repo (in VS Code's built-in Simple Browser):
 
 ### Run it on startup
 
-One instance serves every window, so you only need it running once.
+One instance serves every window, so you only need it running once. Both
+installers open with a small checkbox picker (arrow keys + space) so you choose
+which sources to track — Claude Code, Codex, or both — and write that to
+`config.ini`. Skip it with `-Sources claude,codex` (PowerShell) or
+`--sources claude,codex` (shell).
 
 - **Windows:** `./install.ps1` registers a hidden Task Scheduler job that starts
   the server at login and restarts it if it dies. Remove it with
@@ -102,8 +118,9 @@ working / needs-you / finished, `r` refreshes, `q` quits. Needs a real terminal;
 
 Optional. The defaults are fine. To change anything, edit `config.ini`
 (next to `server.py`) - it's fully commented. Twenty-ish knobs: port, theme,
-which transitions notify you, what the Resume button does, the answer permission
-mode, and so on.
+which sources to show (Claude / Codex), which transitions notify you, what the
+Resume button does, the answer permission mode, and so on. The source toggles
+are also in the in-app settings panel (the gear icon).
 
 Any key can also be set with an environment variable, which wins over the file:
 
