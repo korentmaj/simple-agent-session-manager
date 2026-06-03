@@ -39,6 +39,7 @@ go for it - PRs welcome, and per the GPL anything you ship has to stay open.
 - Pin the ones you care about, archive the rest.
 - Shows per-session stats: context size, tokens used, runtime, message count.
 - Has a keyboard-driven TUI if you'd rather stay in the terminal.
+- Works over VS Code Remote-SSH too — run it on the remote box (see [REMOTE.md](REMOTE.md)).
 - Reads your transcripts read-only. No network, no telemetry, no dependencies.
 
 ## Requirements
@@ -77,6 +78,13 @@ One instance serves every window, so you only need it running once.
   `schtasks /delete /tn SimpleAgentSessionManager /f`.
 - **macOS / Linux:** `./install.sh` starts it and prints a ready-made `launchd`
   or `systemd --user` snippet.
+
+### Remote / SSH workspaces
+
+Working over VS Code Remote-SSH? It works there too — run the server on the
+remote machine (that's where Claude Code writes its transcripts) and let VS Code
+forward port 3456. `Ctrl+Alt+D` in the remote window then shows the remote
+sessions. Full guide: **[REMOTE.md](REMOTE.md)**.
 
 ## Terminal UI
 
