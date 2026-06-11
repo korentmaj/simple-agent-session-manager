@@ -205,6 +205,58 @@ def save_config(updates: dict) -> bool:
         return False
 
 
+# ── pin / archive state (persisted server-side) ───────────────────────────────
+# Kept on disk next to config.ini so it survives the browser losing localStorage
+# (VS Code's embedded browser wipes it on restart) and outlives the 24h/per-repo
+# window the session list is otherwise capped to.
+_STATE_LOCK = threading.Lock()
+
+
+def _state_path() -> str:
+    cfg = os.environ.get("SASM_CONFIG") or str(Path(__file__).with_name("config.ini"))
+    return str(Path(cfg).with_name("dashboard_state.json"))
+
+
+def load_state() -> dict:
+    """Read the persisted {pinned, archived} id lists (best effort, never raises)."""
+    try:
+        with open(_state_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = {}
+    pinned   = [i for i in (data.get("pinned")   or []) if isinstance(i, str)]
+    archived = [i for i in (data.get("archived") or []) if isinstance(i, str)]
+    return {"pinned": pinned, "archived": archived}
+
+
+def save_state(state: dict) -> bool:
+    path = _state_path()
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"pinned": state["pinned"], "archived": state["archived"]}, fh)
+        os.replace(tmp, path)               # atomic on POSIX and Windows
+        return True
+    except OSError:
+        return False
+
+
+def update_state(action: str, sid: str, on: bool) -> dict | None:
+    """Toggle one id on/off in the pinned or archived list and persist it."""
+    if action not in ("pin", "archive") or not sid:
+        return None
+    key = "pinned" if action == "pin" else "archived"
+    with _STATE_LOCK:
+        state = load_state()
+        lst = state[key]
+        if on and sid not in lst:
+            lst.append(sid)
+        elif not on and sid in lst:
+            lst.remove(sid)
+        save_state(state)
+        return state
+
+
 QUESTION_TOOLS = {"AskUserQuestion", "ExitPlanMode"}
 # Beyond this many seconds without a write, a mid-tool/in-progress session is
 # treated as settled (so a crashed-mid-tool session doesn't show "working" forever).
@@ -577,7 +629,7 @@ def is_worktree(cwd: str) -> bool:
 # ── session gathering ─────────────────────────────────────────────────────────
 
 def _build_session(info: dict, mtime: datetime, now: datetime,
-                   fallback_id: str, agent: str):
+                   fallback_id: str, agent: str, force: bool = False):
     """Turn a parsed summary into a session card dict, or None if it's filtered out.
 
     Status classification is identical across sources; Codex simply never sets
@@ -596,8 +648,8 @@ def _build_session(info: dict, mtime: datetime, now: datetime,
     else:
         status = "idle"
 
-    if status == "finished" and not SHOW_FINISHED:
-        return None
+    if status == "finished" and not SHOW_FINISHED and not force:
+        return None       # pinned/archived sessions show even when finished is hidden
 
     duration = 0
     if info["first_ts"] and info["last_ts"]:
@@ -703,6 +755,74 @@ def _gather_codex(now: datetime, cutoff: datetime) -> list[dict]:
     return sessions
 
 
+def _gather_forced(now: datetime, wanted: set[str], have: set[str]) -> list[dict]:
+    """Build cards for pinned/archived ids that the recency window dropped.
+
+    Without this, a pinned session ages out of the 24h / per-repo window and
+    silently disappears while its id lingers in the saved state — the archive
+    view goes empty even though the count says otherwise. We look the transcript
+    back up by id and force-include it, ignoring the cutoff and per-repo cap.
+    """
+    missing = {i for i in wanted if i not in have}
+    if not missing:
+        return []
+    extra: list[dict] = []
+
+    # Claude: the transcript filename stem *is* the session id, so it's a cheap
+    # direct lookup across the project dirs.
+    if "claude" in SOURCES and PROJECTS_DIR.exists():
+        for sid in list(missing):
+            if not _ID_RE.fullmatch(sid):
+                continue
+            for project_dir in PROJECTS_DIR.iterdir():
+                if not project_dir.is_dir():
+                    continue
+                cand = project_dir / (sid + ".jsonl")
+                if not cand.exists():
+                    continue
+                try:
+                    mtime = datetime.fromtimestamp(cand.stat().st_mtime, tz=timezone.utc)
+                    info = get_summary(cand)
+                except OSError:
+                    info = None
+                if info and info["cwd"] and info["last_role"] is not None:
+                    card = _build_session(info, mtime, now, cand.stem, "claude", force=True)
+                    if card:
+                        extra.append(card)
+                        missing.discard(sid)
+                break
+
+    # Codex: the id isn't the filename, so scan rollouts (newest first) until the
+    # wanted ids are found. Summaries are mtime-cached, so repeat polls stay cheap.
+    if missing and "codex" in SOURCES and CODEX_SESSIONS_DIR.exists():
+        try:
+            files = sorted(CODEX_SESSIONS_DIR.rglob("rollout-*.jsonl"),
+                           key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            files = []
+        names = _codex_thread_names()
+        for path in files:
+            if not missing:
+                break
+            try:
+                info = get_summary(path, summarize_codex)
+            except OSError:
+                continue
+            if not info or not info["cwd"] or info["last_role"] is None:
+                continue
+            sid = info.get("session_id") or path.stem
+            if sid not in missing:
+                continue
+            if info.get("session_id") in names:
+                info = {**info, "title": names[info["session_id"]]}
+            mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            card = _build_session(info, mtime, now, path.stem, "codex", force=True)
+            if card:
+                extra.append(card)
+            missing.discard(sid)
+    return extra
+
+
 def gather_sessions() -> list[dict]:
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=HOURS_BACK)
@@ -712,6 +832,14 @@ def gather_sessions() -> list[dict]:
         sessions += _gather_claude(now, cutoff)
     if "codex" in SOURCES:
         sessions += _gather_codex(now, cutoff)
+
+    # Pinned/archived sessions must persist even once they fall outside the
+    # recency window, otherwise pins vanish and the archive shows empty.
+    state = load_state()
+    wanted = set(state["pinned"]) | set(state["archived"])
+    if wanted:
+        have = {s["session_id"] for s in sessions}
+        sessions += _gather_forced(now, wanted, have)
 
     priority = {"working": 0, "waiting": 1, "finished": 2, "idle": 3}
     sessions.sort(key=lambda s: (priority.get(s["status"], 9), -s["mtime"]))
@@ -1023,6 +1151,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/sessions":
             return self._api_sessions(query)
 
+        if parsed.path == "/api/state":
+            return self._send(200, "application/json; charset=utf-8",
+                              json.dumps(load_state()).encode("utf-8"))
+
         if parsed.path == "/open":
             return self._open(query)
 
@@ -1036,7 +1168,27 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return self._answer()
         if parsed.path == "/config":
             return self._save_config()
+        if parsed.path == "/api/state":
+            return self._save_state()
         return self._send(404, "text/plain", b"not found")
+
+    def _save_state(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            length = 0
+        raw = self.rfile.read(length) if length else b""
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError:
+            body = {}
+        state = update_state(body.get("action", ""), body.get("id", ""),
+                             bool(body.get("on", False)))
+        if state is None:
+            return self._send(400, "application/json; charset=utf-8",
+                              json.dumps({"ok": False}).encode("utf-8"))
+        self._send(200, "application/json; charset=utf-8",
+                   json.dumps({"ok": True, **state}).encode("utf-8"))
 
     def _save_config(self):
         global _CONFIG_GEN
@@ -1531,20 +1683,37 @@ let showArchived = false;
 let lastSig = "";                                 // skip re-render when nothing changed
 let modalOpen = false;
 
-// ── pin / archive state (persisted locally in the browser) ────────────────────
-const store = {
-  get(key) { try { return JSON.parse(localStorage.getItem(key) || "[]"); } catch { return []; } },
-  set(key, arr) { try { localStorage.setItem(key, JSON.stringify(arr)); } catch {} },
-};
-let pinned   = new Set(store.get("cd_pinned"));
-let archived = new Set(store.get("cd_archived"));
+// ── pin / archive state (persisted server-side so it survives restarts) ───────
+// The browser used to keep this in localStorage, but VS Code's embedded browser
+// wipes that on restart and the server also dropped pinned/archived sessions once
+// they aged out of the 24h window. State now lives on disk next to config.ini.
+let pinned   = new Set();
+let archived = new Set();
+async function loadState() {
+  try {
+    const r = await fetch("/api/state");
+    if (!r.ok) return;
+    const d = await r.json();
+    pinned   = new Set(d.pinned   || []);
+    archived = new Set(d.archived || []);
+  } catch {}
+}
+function persistState(action, id, on) {
+  fetch("/api/state", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action, id, on }),
+  }).catch(() => {});                            // optimistic: UI already updated
+}
 function togglePin(id) {
-  pinned.has(id) ? pinned.delete(id) : pinned.add(id);
-  store.set("cd_pinned", [...pinned]); lastSig = ""; refresh();
+  const on = !pinned.has(id);
+  on ? pinned.add(id) : pinned.delete(id);
+  persistState("pin", id, on); lastSig = ""; refresh();
 }
 function toggleArchive(id) {
-  archived.has(id) ? archived.delete(id) : archived.add(id);
-  store.set("cd_archived", [...archived]); lastSig = ""; refresh();
+  const on = !archived.has(id);
+  on ? archived.add(id) : archived.delete(id);
+  persistState("archive", id, on); lastSig = ""; refresh();
 }
 
 const ICONS = {
@@ -1989,10 +2158,13 @@ function buildFilters(sessions) {
   el.appendChild(mk("waiting",  "need you", counts.waiting));
   el.appendChild(mk("finished", "finished", counts.finished));
 
-  if (archived.size) {
+  // Count only archived sessions actually present, so the chip never claims
+  // more than the archive view can show (the old bug: count stuck, view empty).
+  const archivedCount = sessions.filter(s => archived.has(s.session_id)).length;
+  if (archivedCount) {
     const chip = document.createElement("button");
     chip.className = "filter-chip" + (showArchived ? " active" : "");
-    const b = document.createElement("b"); b.textContent = archived.size;
+    const b = document.createElement("b"); b.textContent = archivedCount;
     chip.appendChild(b);
     chip.appendChild(document.createTextNode(" archived"));
     chip.addEventListener("click", () => { showArchived = !showArchived; lastSig = ""; refresh(); });
@@ -2106,7 +2278,7 @@ function stopPolling() {
 document.addEventListener("visibilitychange", () => {
   document.hidden ? stopPolling() : startPolling();
 });
-startPolling();
+loadState().then(startPolling);                  // load pins/archives before first render
 </script>
 </body>
 </html>"""
