@@ -211,6 +211,10 @@ def save_config(updates: dict) -> bool:
 # window the session list is otherwise capped to.
 _STATE_LOCK = threading.Lock()
 
+# Names of the curated per-card colors (see CELL_COLORS in the client). Stored by
+# name, not hex, so the actual shades can be retuned without migrating saved state.
+CELL_COLOR_NAMES = {"coral", "amber", "green", "teal", "blue", "violet", "pink", "slate"}
+
 
 def _state_path() -> str:
     cfg = os.environ.get("SASM_CONFIG") or str(Path(__file__).with_name("config.ini"))
@@ -226,7 +230,10 @@ def load_state() -> dict:
         data = {}
     pinned   = [i for i in (data.get("pinned")   or []) if isinstance(i, str)]
     archived = [i for i in (data.get("archived") or []) if isinstance(i, str)]
-    return {"pinned": pinned, "archived": archived}
+    raw_colors = data.get("colors") if isinstance(data.get("colors"), dict) else {}
+    colors = {k: v for k, v in raw_colors.items()
+              if isinstance(k, str) and v in CELL_COLOR_NAMES}
+    return {"pinned": pinned, "archived": archived, "colors": colors}
 
 
 def save_state(state: dict) -> bool:
@@ -234,25 +241,36 @@ def save_state(state: dict) -> bool:
     tmp = path + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"pinned": state["pinned"], "archived": state["archived"]}, fh)
+            json.dump({"pinned": state["pinned"], "archived": state["archived"],
+                       "colors": state.get("colors", {})}, fh)
         os.replace(tmp, path)               # atomic on POSIX and Windows
         return True
     except OSError:
         return False
 
 
-def update_state(action: str, sid: str, on: bool) -> dict | None:
-    """Toggle one id on/off in the pinned or archived list and persist it."""
-    if action not in ("pin", "archive") or not sid:
+def update_state(action: str, sid: str, on: bool, name: str = "") -> dict | None:
+    """Mutate one session's pinned/archived/color state and persist it.
+
+    pin/archive toggle the id in a list via `on`. color sets state["colors"][sid]
+    to `name` (one of CELL_COLOR_NAMES), or clears it when `name` isn't a known
+    color (covers "clear" and any junk).
+    """
+    if action not in ("pin", "archive", "color") or not sid:
         return None
-    key = "pinned" if action == "pin" else "archived"
     with _STATE_LOCK:
         state = load_state()
-        lst = state[key]
-        if on and sid not in lst:
-            lst.append(sid)
-        elif not on and sid in lst:
-            lst.remove(sid)
+        if action == "color":
+            if name in CELL_COLOR_NAMES:
+                state["colors"][sid] = name
+            else:
+                state["colors"].pop(sid, None)
+        else:
+            lst = state["pinned" if action == "pin" else "archived"]
+            if on and sid not in lst:
+                lst.append(sid)
+            elif not on and sid in lst:
+                lst.remove(sid)
         save_state(state)
         return state
 
@@ -1183,7 +1201,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
         except ValueError:
             body = {}
         state = update_state(body.get("action", ""), body.get("id", ""),
-                             bool(body.get("on", False)))
+                             bool(body.get("on", False)),
+                             str(body.get("name", "") or ""))
         if state is None:
             return self._send(400, "application/json; charset=utf-8",
                               json.dumps({"ok": False}).encode("utf-8"))
@@ -1532,6 +1551,25 @@ PAGE = r"""<!DOCTYPE html>
   .icon-btn:hover { background: var(--surface-2); color: var(--text); border-color: var(--border); }
   .icon-btn svg { width: 15px; height: 15px; display: block; }
   .icon-btn.pinned { color: var(--accent); }
+  .icon-btn.colored { color: var(--text); }
+
+  /* color picker popover (positioned on <body>, anchored to the paintbrush) */
+  .color-pop {
+    position: fixed; z-index: 60;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 11px; box-shadow: 0 12px 34px rgba(0,0,0,.28);
+    padding: 9px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px;
+  }
+  .color-pop .sw {
+    width: 22px; height: 22px; border-radius: 7px; padding: 0; cursor: pointer;
+    border: 1.5px solid color-mix(in srgb, #000 14%, transparent);
+    display: flex; align-items: center; justify-content: center;
+  }
+  .color-pop .sw.clear {
+    background: var(--surface-2); color: var(--text-dim);
+    border-color: var(--border); font-size: 12px; line-height: 1;
+  }
+  .color-pop .sw.sel { outline: 2px solid var(--text); outline-offset: 1.5px; }
   .answer-btn { background: var(--waiting); }
   .answer-btn:hover { background: color-mix(in srgb, var(--waiting) 85%, #000); }
 
@@ -1689,6 +1727,7 @@ let modalOpen = false;
 // they aged out of the 24h window. State now lives on disk next to config.ini.
 let pinned   = new Set();
 let archived = new Set();
+let colors   = {};                               // session_id -> color name
 async function loadState() {
   try {
     const r = await fetch("/api/state");
@@ -1696,8 +1735,19 @@ async function loadState() {
     const d = await r.json();
     pinned   = new Set(d.pinned   || []);
     archived = new Set(d.archived || []);
+    colors   = d.colors || {};
   } catch {}
 }
+
+// Curated per-card colors: name -> base hue. The card's border and background
+// tint are mixed from this hue against the theme, so they adapt to light/dark.
+// Stored by name server-side, so these shades can change without migrating state.
+const CELL_COLORS = {
+  coral:  "#D7553F", amber:  "#D08B2C", green: "#5C9A4E", teal: "#3E9E92",
+  blue:   "#4C7BD0", violet: "#8268CE", pink:  "#CB5C95", slate: "#6F7E92",
+};
+function cardBorderColor(hue) { return `color-mix(in srgb, ${hue} 60%, var(--border))`; }
+function cardTintColor(hue)   { return `color-mix(in srgb, ${hue} 14%, var(--surface))`; }
 function persistState(action, id, on) {
   fetch("/api/state", {
     method: "POST",
@@ -1715,11 +1765,57 @@ function toggleArchive(id) {
   on ? archived.add(id) : archived.delete(id);
   persistState("archive", id, on); lastSig = ""; refresh();
 }
+function setColor(id, name) {
+  if (name) colors[id] = name; else delete colors[id];
+  fetch("/api/state", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "color", id, name: name || "" }),
+  }).catch(() => {});                            // optimistic: UI already updated
+  closeColorPop(); lastSig = ""; refresh();
+}
+
+// ── color picker popover ──────────────────────────────────────────────────────
+let _colorPop = null;
+function closeColorPop() { if (_colorPop) { _colorPop.remove(); _colorPop = null; } }
+function openColorPop(btn, s) {
+  if (_colorPop) { closeColorPop(); return; }     // second click on the brush closes it
+  const cur = colors[s.session_id];
+  const pop = document.createElement("div");
+  pop.className = "color-pop";
+  pop.addEventListener("click", (e) => e.stopPropagation());
+  for (const [name, hue] of Object.entries(CELL_COLORS)) {
+    const sw = document.createElement("button");
+    sw.className = "sw" + (cur === name ? " sel" : "");
+    sw.style.background = hue; sw.title = name;
+    sw.addEventListener("click", () => setColor(s.session_id, name));
+    pop.appendChild(sw);
+  }
+  const clr = document.createElement("button");
+  clr.className = "sw clear" + (cur ? "" : " sel");
+  clr.title = "Clear color"; clr.textContent = "✕";
+  clr.addEventListener("click", () => setColor(s.session_id, ""));
+  pop.appendChild(clr);
+
+  document.body.appendChild(pop);                 // on body: card has overflow:hidden
+  const r = btn.getBoundingClientRect();
+  const pr = pop.getBoundingClientRect();
+  let left = Math.max(8, r.right - pr.width);
+  let top  = r.bottom + 6;
+  if (top + pr.height > window.innerHeight - 8) top = r.top - pr.height - 6;
+  pop.style.left = left + "px";
+  pop.style.top  = top + "px";
+  _colorPop = pop;
+}
+document.addEventListener("click", () => closeColorPop());   // brush/swatch clicks stopPropagation
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeColorPop(); });
+window.addEventListener("scroll", () => closeColorPop(), true);
 
 const ICONS = {
   pin: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>',
   archive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>',
   unarchive: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8 5.7 4.3A1 1 0 0 1 6.5 4h11a1 1 0 0 1 .8.4L21 8"/><path d="M21 8v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8z"/><path d="m9 13 3-3 3 3"/><path d="M12 10v6"/></svg>',
+  paintbrush: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.6 17.9-10.7-2.9"/><path d="M18.4 2.6a1 1 0 1 1 3 3L17.4 9.6a.5.5 0 0 0 0 .7l.9.95a2.4 2.4 0 0 1 0 3.4l-.9.94a.5.5 0 0 1-.71 0L8.35 9.35a.5.5 0 0 1 0-.71l.95-.94a2.4 2.4 0 0 1 3.4 0l.95.94a.5.5 0 0 0 .7 0z"/><path d="M9 8c-1.8 2.7-4 3.46-6.58 3.95a.5.5 0 0 0-.3.82l7.32 8.88a1 1 0 0 0 1.18.2C12.74 20.4 16 16.8 16 15"/></svg>',
 };
 function iconBtn(svg, title, cls, onClick) {
   const b = document.createElement("button");
@@ -1856,6 +1952,11 @@ function buildCard(s, now) {
       isPinned ? "pinned" : "", () => togglePin(s.session_id)));
   actions.appendChild(iconBtn(isArch ? ICONS.unarchive : ICONS.archive,
       isArch ? "Unarchive" : "Archive", "", () => toggleArchive(s.session_id)));
+  const colName = colors[s.session_id];
+  const brushBtn = iconBtn(ICONS.paintbrush, "Color", colName ? "colored" : "",
+      () => openColorPop(brushBtn, s));
+  if (colName && CELL_COLORS[colName]) brushBtn.style.color = CELL_COLORS[colName];
+  actions.appendChild(brushBtn);
 
   // Codex is read-only: keep pin/archive, drop Resume/Answer and the card click.
   if (!isCodex) {
@@ -1885,6 +1986,12 @@ function buildCard(s, now) {
   }
 
   if (isPinned) li.classList.add("pinned");
+
+  // Custom color: tint border + background, but let the urgent "waiting" look win.
+  if (colName && CELL_COLORS[colName] && s.status !== "waiting") {
+    li.style.borderColor = cardBorderColor(CELL_COLORS[colName]);
+    li.style.background  = cardTintColor(CELL_COLORS[colName]);
+  }
 
   li.appendChild(ico);
   li.appendChild(body);
